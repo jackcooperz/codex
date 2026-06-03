@@ -369,6 +369,24 @@ Example:
 
 When `nextCursor` is `null`, you’ve reached the final page.
 
+`thread/catalog/subscribe` watches future metadata changes for the same kind of query without draining existing history. Install the subscription before calling `thread/list` when you need a race-free sidebar bootstrap; after the subscribe response arrives, buffer catalog notifications until the list response arrives, then apply the complete summaries idempotently. The summary contains sidebar metadata such as id, preview/name, cwd, timestamps, archive state, git info, source, and status; it does not contain turns, items, messages, deltas, tool state, or runtime history. The subscription matches the query, not the initial page, so a matching thread outside the loaded page can still produce a change notification.
+
+```json
+{ "method": "thread/catalog/subscribe", "id": 21, "params": {
+    "subscriptionId": "sidebar-active",
+    "modelProviders": ["openai"],
+    "archived": false,
+    "cwd": "/Users/me/project"
+} }
+{ "id": 21, "result": {} }
+{ "method": "thread/catalog/changed", "params": {
+    "subscriptionId": "sidebar-active",
+    "thread": { "id": "thr_z", "preview": "Fix tests", "updatedAt": 1730832222, "archivedAt": null, "status": { "type": "active", "activeFlags": [] } }
+} }
+```
+
+Subscriptions are connection-local and keyed by `subscriptionId`; resending `thread/catalog/subscribe` with the same id replaces the previous query. Use `thread/catalog/unsubscribe` when the view no longer needs updates. Reconnecting clients should subscribe again and refetch the current page with `thread/list`; catalog subscriptions do not replay changes that happened while the connection was offline.
+
 ### Example: List loaded threads
 
 `thread/loaded/list` returns thread ids currently loaded in memory. This is useful when you want to check which sessions are active without scanning rollouts on disk.

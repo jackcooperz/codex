@@ -12,6 +12,7 @@ use codex_protocol::ThreadId;
 use std::collections::HashMap;
 use std::sync::Arc;
 use tokio::sync::Mutex;
+use tokio::sync::broadcast;
 #[cfg(test)]
 use tokio::sync::mpsc;
 use tokio::sync::watch;
@@ -21,6 +22,7 @@ pub(crate) struct ThreadWatchManager {
     state: Arc<Mutex<ThreadWatchState>>,
     outgoing: Option<Arc<OutgoingMessageSender>>,
     running_turn_count_tx: watch::Sender<usize>,
+    status_change_tx: broadcast::Sender<ThreadStatusChangedNotification>,
 }
 
 pub(crate) struct ThreadWatchActiveGuard {
@@ -73,19 +75,23 @@ impl Default for ThreadWatchManager {
 impl ThreadWatchManager {
     pub(crate) fn new() -> Self {
         let (running_turn_count_tx, _running_turn_count_rx) = watch::channel(0);
+        let (status_change_tx, _status_change_rx) = broadcast::channel(128);
         Self {
             state: Arc::new(Mutex::new(ThreadWatchState::default())),
             outgoing: None,
             running_turn_count_tx,
+            status_change_tx,
         }
     }
 
     pub(crate) fn new_with_outgoing(outgoing: Arc<OutgoingMessageSender>) -> Self {
         let (running_turn_count_tx, _running_turn_count_rx) = watch::channel(0);
+        let (status_change_tx, _status_change_rx) = broadcast::channel(128);
         Self {
             state: Arc::new(Mutex::new(ThreadWatchState::default())),
             outgoing: Some(outgoing),
             running_turn_count_tx,
+            status_change_tx,
         }
     }
 
@@ -234,13 +240,20 @@ impl ThreadWatchManager {
         };
         let _ = self.running_turn_count_tx.send(running_turn_count);
 
-        if let Some(notification) = notification
-            && let Some(outgoing) = &self.outgoing
-        {
-            outgoing
-                .send_server_notification(ServerNotification::ThreadStatusChanged(notification))
-                .await;
+        if let Some(notification) = notification {
+            let _ = self.status_change_tx.send(notification.clone());
+            if let Some(outgoing) = &self.outgoing {
+                outgoing
+                    .send_server_notification(ServerNotification::ThreadStatusChanged(notification))
+                    .await;
+            }
         }
+    }
+
+    pub(crate) fn subscribe_status_changes(
+        &self,
+    ) -> broadcast::Receiver<ThreadStatusChangedNotification> {
+        self.status_change_tx.subscribe()
     }
 
     pub(crate) async fn subscribe(

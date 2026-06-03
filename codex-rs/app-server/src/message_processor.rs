@@ -334,6 +334,8 @@ impl MessageProcessor {
         let pending_thread_unloads = Arc::new(Mutex::new(HashSet::new()));
         let thread_watch_manager =
             crate::thread_status::ThreadWatchManager::new_with_outgoing(outgoing.clone());
+        let thread_catalog_subscriptions =
+            crate::request_processors::ThreadCatalogSubscriptions::new(outgoing.clone());
         let thread_list_state_permit = Arc::new(Semaphore::new(/*permits*/ 1));
         let workspace_settings_cache =
             Arc::new(workspace_settings::WorkspaceSettingsCache::default());
@@ -417,6 +419,7 @@ impl MessageProcessor {
             thread_state_manager.clone(),
             state_db.clone(),
         );
+        let thread_catalog_subscriptions_for_turns = thread_catalog_subscriptions.clone();
         let thread_processor = ThreadRequestProcessor::new(
             auth_manager.clone(),
             Arc::clone(&thread_manager),
@@ -428,6 +431,7 @@ impl MessageProcessor {
             Arc::clone(&pending_thread_unloads),
             thread_state_manager.clone(),
             thread_watch_manager.clone(),
+            thread_catalog_subscriptions,
             Arc::clone(&thread_list_state_permit),
             thread_goal_processor.clone(),
             state_db,
@@ -444,6 +448,7 @@ impl MessageProcessor {
             pending_thread_unloads,
             thread_state_manager,
             thread_watch_manager,
+            thread_catalog_subscriptions_for_turns,
             thread_list_state_permit,
             Arc::clone(&skills_watcher),
         );
@@ -1083,6 +1088,16 @@ impl MessageProcessor {
             }
             ClientRequest::ThreadList { params, .. } => {
                 self.thread_processor.thread_list(params).await
+            }
+            ClientRequest::ThreadCatalogSubscribe { params, .. } => {
+                self.thread_processor
+                    .thread_catalog_subscribe(connection_id, params)
+                    .await
+            }
+            ClientRequest::ThreadCatalogUnsubscribe { params, .. } => {
+                self.thread_processor
+                    .thread_catalog_unsubscribe(connection_id, params)
+                    .await
             }
             ClientRequest::ThreadSearch { params, .. } => {
                 self.thread_processor.thread_search(params).await

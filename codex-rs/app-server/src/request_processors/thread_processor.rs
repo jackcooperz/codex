@@ -6,13 +6,14 @@ use codex_protocol::models::BUILT_IN_PERMISSION_PROFILE_WORKSPACE;
 const THREAD_LIST_DEFAULT_LIMIT: usize = 25;
 const THREAD_LIST_MAX_LIMIT: usize = 100;
 
-struct ThreadListFilters {
-    model_providers: Option<Vec<String>>,
-    source_kinds: Option<Vec<ThreadSourceKind>>,
-    archived: bool,
-    cwd_filters: Option<Vec<PathBuf>>,
-    search_term: Option<String>,
-    use_state_db_only: bool,
+#[derive(Clone)]
+pub(super) struct ThreadListFilters {
+    pub(super) model_providers: Option<Vec<String>>,
+    pub(super) source_kinds: Option<Vec<ThreadSourceKind>>,
+    pub(super) archived: bool,
+    pub(super) cwd_filters: Option<Vec<PathBuf>>,
+    pub(super) search_term: Option<String>,
+    pub(super) use_state_db_only: bool,
 }
 
 fn collect_resume_override_mismatches(
@@ -330,10 +331,12 @@ pub(crate) struct ThreadRequestProcessor {
     pub(super) pending_thread_unloads: Arc<Mutex<HashSet<ThreadId>>>,
     pub(super) thread_state_manager: ThreadStateManager,
     pub(super) thread_watch_manager: ThreadWatchManager,
+    pub(super) thread_catalog_subscriptions: ThreadCatalogSubscriptions,
     pub(super) thread_list_state_permit: Arc<Semaphore>,
     pub(super) thread_goal_processor: ThreadGoalRequestProcessor,
     pub(super) state_db: Option<StateDbHandle>,
     pub(super) background_tasks: TaskTracker,
+    pub(super) shutdown_token: CancellationToken,
     pub(super) skills_watcher: Arc<SkillsWatcher>,
 }
 
@@ -350,12 +353,13 @@ impl ThreadRequestProcessor {
         pending_thread_unloads: Arc<Mutex<HashSet<ThreadId>>>,
         thread_state_manager: ThreadStateManager,
         thread_watch_manager: ThreadWatchManager,
+        thread_catalog_subscriptions: ThreadCatalogSubscriptions,
         thread_list_state_permit: Arc<Semaphore>,
         thread_goal_processor: ThreadGoalRequestProcessor,
         state_db: Option<StateDbHandle>,
         skills_watcher: Arc<SkillsWatcher>,
     ) -> Self {
-        Self {
+        let processor = Self {
             auth_manager,
             thread_manager,
             outgoing,
@@ -366,12 +370,43 @@ impl ThreadRequestProcessor {
             pending_thread_unloads,
             thread_state_manager,
             thread_watch_manager,
+            thread_catalog_subscriptions,
             thread_list_state_permit,
             thread_goal_processor,
             state_db,
             background_tasks: TaskTracker::new(),
+            shutdown_token: CancellationToken::new(),
             skills_watcher,
-        }
+        };
+        processor.spawn_catalog_status_task();
+        processor
+    }
+
+    fn spawn_catalog_status_task(&self) {
+        let mut status_changes = self.thread_watch_manager.subscribe_status_changes();
+        let shutdown_token = self.shutdown_token.clone();
+        let this = self.clone();
+        self.background_tasks.spawn(async move {
+            loop {
+                let status_change = tokio::select! {
+                    _ = shutdown_token.cancelled() => break,
+                    status_change = status_changes.recv() => status_change,
+                };
+                match status_change {
+                    Ok(notification) => match ThreadId::from_string(&notification.thread_id) {
+                        Ok(thread_id) => this.publish_thread_catalog_change(thread_id).await,
+                        Err(err) => warn!(
+                            thread_id = %notification.thread_id,
+                            "failed to parse thread id from status change: {err}"
+                        ),
+                    },
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
+                        warn!("catalog status subscription lagged by {skipped} updates");
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                }
+            }
+        });
     }
 
     pub(crate) async fn thread_start(
@@ -448,9 +483,12 @@ impl ThreadRequestProcessor {
                     .send_response(request_id.clone(), response)
                     .await;
                 for thread_id in archived_thread_ids {
+                    self.publish_thread_catalog_change(thread_id).await;
                     self.outgoing
                         .send_server_notification(ServerNotification::ThreadArchived(
-                            ThreadArchivedNotification { thread_id },
+                            ThreadArchivedNotification {
+                                thread_id: thread_id.to_string(),
+                            },
                         ))
                         .await;
                 }
@@ -489,6 +527,9 @@ impl ThreadRequestProcessor {
                     .send_response(request_id.clone(), response)
                     .await;
                 if let Some(notification) = notification {
+                    if let Ok(thread_id) = ThreadId::from_string(&notification.thread_id) {
+                        self.publish_thread_catalog_change(thread_id).await;
+                    }
                     self.outgoing
                         .send_server_notification(ServerNotification::ThreadNameUpdated(
                             notification,
@@ -505,9 +546,18 @@ impl ThreadRequestProcessor {
         &self,
         params: ThreadMetadataUpdateParams,
     ) -> Result<Option<ClientResponsePayload>, JSONRPCErrorError> {
+        let thread_id = params.thread_id.clone();
         self.thread_metadata_update_response_inner(params)
             .await
-            .map(|response| Some(response.into()))
+            .map(|response| {
+                if let Ok(thread_id) = ThreadId::from_string(&thread_id) {
+                    let this = self.clone();
+                    self.background_tasks.spawn(async move {
+                        this.publish_thread_catalog_change(thread_id).await;
+                    });
+                }
+                Some(response.into())
+            })
     }
 
     pub(crate) async fn thread_memory_mode_set(
@@ -537,6 +587,9 @@ impl ThreadRequestProcessor {
                 self.outgoing
                     .send_response(request_id.clone(), response)
                     .await;
+                if let Ok(thread_id) = ThreadId::from_string(&notification.thread_id) {
+                    self.publish_thread_catalog_change(thread_id).await;
+                }
                 self.outgoing
                     .send_server_notification(ServerNotification::ThreadUnarchived(notification))
                     .await;
@@ -583,6 +636,29 @@ impl ThreadRequestProcessor {
         self.thread_list_response_inner(params)
             .await
             .map(|response| Some(response.into()))
+    }
+
+    pub(crate) async fn thread_catalog_subscribe(
+        &self,
+        connection_id: ConnectionId,
+        params: ThreadCatalogSubscribeParams,
+    ) -> Result<Option<ClientResponsePayload>, JSONRPCErrorError> {
+        self.thread_catalog_subscribe_inner(connection_id, params)
+            .await
+            .map(|response| Some(response.into()))
+    }
+
+    pub(crate) async fn thread_catalog_unsubscribe(
+        &self,
+        connection_id: ConnectionId,
+        params: ThreadCatalogUnsubscribeParams,
+    ) -> Result<Option<ClientResponsePayload>, JSONRPCErrorError> {
+        Ok(Some(
+            self.thread_catalog_subscriptions
+                .unsubscribe(connection_id, params)
+                .await
+                .into(),
+        ))
     }
 
     pub(crate) async fn thread_search(
@@ -778,6 +854,7 @@ impl ThreadRequestProcessor {
             outgoing: Arc::clone(&self.outgoing),
             pending_thread_unloads: Arc::clone(&self.pending_thread_unloads),
             thread_watch_manager: self.thread_watch_manager.clone(),
+            thread_catalog_subscriptions: self.thread_catalog_subscriptions.clone(),
             thread_list_state_permit: self.thread_list_state_permit.clone(),
             fallback_model_provider: self.config.model_provider_id.clone(),
             codex_home: self.config.codex_home.to_path_buf(),
@@ -873,6 +950,7 @@ impl ThreadRequestProcessor {
             outgoing: Arc::clone(&self.outgoing),
             pending_thread_unloads: Arc::clone(&self.pending_thread_unloads),
             thread_watch_manager: self.thread_watch_manager.clone(),
+            thread_catalog_subscriptions: self.thread_catalog_subscriptions.clone(),
             thread_list_state_permit: self.thread_list_state_permit.clone(),
             fallback_model_provider: self.config.model_provider_id.clone(),
             codex_home: self.config.codex_home.to_path_buf(),
@@ -910,6 +988,7 @@ impl ThreadRequestProcessor {
     }
 
     pub(crate) async fn drain_background_tasks(&self) {
+        self.shutdown_token.cancel();
         self.background_tasks.close();
         if tokio::time::timeout(Duration::from_secs(10), self.background_tasks.wait())
             .await
@@ -1188,6 +1267,7 @@ impl ThreadRequestProcessor {
             active_permission_profile,
             reasoning_effort: config_snapshot.reasoning_effort,
         };
+        let catalog_summary = thread_summary_from_thread(thread.clone(), /*archived_at*/ None);
         let notif = thread_started_notification(thread);
         listener_task_context
             .outgoing
@@ -1197,6 +1277,13 @@ impl ThreadRequestProcessor {
                 otel.name = "app_server.thread_start.send_response",
             ))
             .await;
+
+        if !catalog_summary.ephemeral {
+            listener_task_context
+                .thread_catalog_subscriptions
+                .publish_thread_summary(catalog_summary)
+                .await;
+        }
 
         listener_task_context
             .outgoing
@@ -1275,7 +1362,7 @@ impl ThreadRequestProcessor {
     async fn thread_archive_inner(
         &self,
         params: ThreadArchiveParams,
-    ) -> Result<(ThreadArchiveResponse, Vec<String>), JSONRPCErrorError> {
+    ) -> Result<(ThreadArchiveResponse, Vec<ThreadId>), JSONRPCErrorError> {
         let _thread_list_state_permit = self.acquire_thread_list_state_permit().await?;
         self.thread_archive_response(params).await
     }
@@ -1283,7 +1370,7 @@ impl ThreadRequestProcessor {
     async fn thread_archive_response(
         &self,
         params: ThreadArchiveParams,
-    ) -> Result<(ThreadArchiveResponse, Vec<String>), JSONRPCErrorError> {
+    ) -> Result<(ThreadArchiveResponse, Vec<ThreadId>), JSONRPCErrorError> {
         let thread_id = ThreadId::from_string(&params.thread_id)
             .map_err(|err| invalid_request(format!("invalid session id: {err}")))?;
 
@@ -1360,7 +1447,7 @@ impl ThreadRequestProcessor {
             .await
         {
             Ok(()) => {
-                archived_thread_ids.push(parent_thread_id.to_string());
+                archived_thread_ids.push(*parent_thread_id);
             }
             Err(err) => return Err(thread_store_archive_error("archive", err)),
         }
@@ -1375,7 +1462,7 @@ impl ThreadRequestProcessor {
                 .await
             {
                 Ok(()) => {
-                    archived_thread_ids.push(descendant_thread_id.to_string());
+                    archived_thread_ids.push(descendant_thread_id);
                 }
                 Err(err) => {
                     warn!(
@@ -1849,6 +1936,75 @@ impl ThreadRequestProcessor {
             next_cursor,
             backwards_cursor,
         })
+    }
+
+    async fn thread_catalog_subscribe_inner(
+        &self,
+        connection_id: ConnectionId,
+        params: ThreadCatalogSubscribeParams,
+    ) -> Result<ThreadCatalogSubscribeResponse, JSONRPCErrorError> {
+        let ThreadCatalogSubscribeParams {
+            subscription_id,
+            model_providers,
+            source_kinds,
+            archived,
+            cwd,
+            search_term,
+        } = params;
+        if subscription_id.trim().is_empty() {
+            return Err(invalid_request("subscriptionId must not be empty"));
+        }
+        let cwd_filters = normalize_thread_list_cwd_filters(cwd)?;
+        let model_providers =
+            model_providers.or_else(|| Some(vec![self.config.model_provider_id.clone()]));
+        Ok(self
+            .thread_catalog_subscriptions
+            .subscribe(
+                connection_id,
+                subscription_id,
+                ThreadListFilters {
+                    model_providers,
+                    source_kinds,
+                    archived: archived.unwrap_or(false),
+                    cwd_filters,
+                    search_term,
+                    use_state_db_only: true,
+                },
+            )
+            .await)
+    }
+
+    async fn publish_thread_catalog_change(&self, thread_id: ThreadId) {
+        let stored_thread = match self
+            .thread_store
+            .read_thread(StoreReadThreadParams {
+                thread_id,
+                include_archived: true,
+                include_history: false,
+            })
+            .await
+        {
+            Ok(stored_thread) => stored_thread,
+            Err(ThreadStoreError::ThreadNotFound { .. }) => return,
+            Err(err) => {
+                warn!("failed to read thread {thread_id} for catalog notification: {err}");
+                return;
+            }
+        };
+
+        let status = self
+            .thread_watch_manager
+            .loaded_status_for_thread(&thread_id.to_string())
+            .await;
+        let summary = thread_summary_from_stored_thread(
+            stored_thread,
+            self.config.model_provider_id.as_str(),
+            &self.config.cwd,
+            status,
+        );
+        self.thread_catalog_subscriptions
+            .publish_thread_summary(summary)
+            .await;
     }
 
     async fn thread_search_response_inner(
@@ -2333,6 +2489,9 @@ impl ThreadRequestProcessor {
     }
 
     pub(crate) async fn connection_closed(&self, connection_id: ConnectionId) {
+        self.thread_catalog_subscriptions
+            .connection_closed(connection_id)
+            .await;
         let thread_ids = self
             .thread_state_manager
             .remove_connection(connection_id)
@@ -3372,6 +3531,8 @@ impl ThreadRequestProcessor {
             )
             .await;
         }
+
+        self.publish_thread_catalog_change(thread_id).await;
 
         self.outgoing
             .send_server_notification(ServerNotification::ThreadStarted(notif))
